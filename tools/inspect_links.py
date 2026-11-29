@@ -50,6 +50,9 @@ RE_FILENAME = re.compile(r'\d\d\d\d-\d\d-\d\d-this-week-in-rust.md$')
 # A regex that matches bare GitHub repo URLs.
 RE_GITHUB_REPO = re.compile(r'https://github.com/[^/]+/[^/]+/?[^/]*$')
 
+# Bare URLs remain text after Markdown rendering instead of becoming links.
+RE_BARE_URL = re.compile(r'https?://[^()\s<>]+')
+
 # A block-list of tracking parameters
 TRACKING_PARAMETERS = set([
     'utm_source',
@@ -94,6 +97,21 @@ def check_truncated_title(tag):
     if title and title.endswith('...') and len(title) == 70:
         diagnostics.warn(f'this link title may be unintentionally truncated: {repr(title)}')
 
+def check_descriptive_title(tag):
+    link = tag.get('href')
+    title = tag.get_text()
+    if title == link or link == f'mailto:{title}':
+        diagnostics.error(f'expected a descriptive title for link: {link}')
+
+def check_bare_urls(tag):
+    for text in tag.find_all(string=True):
+        if (type(text) is not bs4.NavigableString or
+                text.find_parent(['p', 'li']) is not tag or
+                text.find_parent(['a', 'code', 'pre'])):
+            continue
+        for match in RE_BARE_URL.finditer(text):
+            diagnostics.error(f'expected a descriptive title for link: {match.group()}')
+
 def check_suspicious(domain, url):
   if RE_GITHUB_REPO.match(url):
     diagnostics.warn(f"link {url} is directly to a GitHub repo; "
@@ -116,7 +134,7 @@ def extract_links(filename, html, *, deny_project_tooling_links=False):
 
     """
     strict_mode = False
-    tags = ['a', 'h1', 'h2', 'h3', 'h4']
+    tags = ['a', 'h1', 'h2', 'h3', 'h4', 'p', 'li']
     urls = []
 
     # Remember the header level (h2, h3, etc) when we turned on
@@ -131,9 +149,13 @@ def extract_links(filename, html, *, deny_project_tooling_links=False):
             if deny_project_tooling_links and project_tooling_level:
                 diagnostics.error(f'{link}: {PROJECT_TOOLING_LINK_ERROR}')
             if strict_mode:
+                check_descriptive_title(tag)
                 check_truncated_title(tag)
                 trimmed_url = parse_url(filename, link)
                 urls.append(trimmed_url)
+        elif tag.name in ('p', 'li'):
+            if strict_mode:
+                check_bare_urls(tag)
         else:
             level = tag.name
             if project_tooling_level and level <= project_tooling_level:

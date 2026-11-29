@@ -13,3 +13,6 @@ Each case is a multi-document Markdown file. Its first document is JSON metadata
 The fixtures include direct behavior cases and historical regressions.
 `recent_files.json` exercises ordering across directories. Run the production
 inspection commands separately to check the current newsletter content.
+
+The Rust tests run the same cases in `cases/`. Cases in `rust_cases/` exercise
+Rust-specific editorial checks.

@@ -5,6 +5,7 @@ on:
     paths:
       - ".github/workflows/submerge.yml"
       - "tools/submerge/**"
+      - "tools/validation_tests/**"
   push:
     branches:
       - main

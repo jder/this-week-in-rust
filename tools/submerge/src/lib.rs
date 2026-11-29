@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, anyhow, bail};
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use gix::{ObjectId, Repository};
 use log::{info, warn};
 use octocrab::{
@@ -19,6 +19,7 @@ use url::Url;
 
 mod marker;
 mod md;
+pub mod validation;
 
 const GITHUB_OWNER: &str = "rust-lang";
 const GITHUB_REPO: &str = "this-week-in-rust";
@@ -40,10 +41,53 @@ pub struct Args {
 
 #[derive(Debug, Subcommand)]
 pub enum CommandArgs {
+    /// Validate TWiR Markdown and links.
+    Check(CheckArgs),
     /// Discover eligible PRs and write an editable merge buffer.
     Fetch(FetchArgs),
     /// Read an edited merge buffer and create the local multi-parent merge commit.
     Merge(MergeArgs),
+}
+
+#[derive(Debug, Parser)]
+pub struct CheckArgs {
+    /// Checks to run.
+    #[arg(value_enum, default_value_t = CheckMode::All)]
+    pub mode: CheckMode,
+
+    /// Markdown files to inspect. When omitted, inspect recent files from --paths.
+    #[arg(long)]
+    pub file: Vec<PathBuf>,
+
+    /// Directory paths to inspect, separated with colons.
+    #[arg(long, default_value = "content:draft")]
+    pub paths: String,
+
+    /// Number of most-recent matching files to inspect.
+    #[arg(long, default_value_t = 25)]
+    pub num_recent: usize,
+
+    /// Print warnings as well as errors. Warnings do not affect the exit status.
+    #[arg(long)]
+    pub show_warnings: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
+pub enum CheckMode {
+    #[default]
+    All,
+    Links,
+    Markdown,
+}
+
+impl From<CheckMode> for validation::Inspection {
+    fn from(mode: CheckMode) -> Self {
+        match mode {
+            CheckMode::All => Self::All,
+            CheckMode::Links => Self::Links,
+            CheckMode::Markdown => Self::Markdown,
+        }
+    }
 }
 
 #[derive(Debug, Parser)]
@@ -142,8 +186,31 @@ struct CommandContext {
 
 pub async fn run(args: Args) -> Result<()> {
     match args.command {
+        CommandArgs::Check(args) => run_check(args),
         CommandArgs::Fetch(args) => run_fetch(args).await,
         CommandArgs::Merge(args) => run_merge(args),
+    }
+}
+
+fn run_check(args: CheckArgs) -> Result<()> {
+    let files = if args.file.is_empty() {
+        validation::recent_files(&args.paths, args.num_recent)?
+    } else {
+        args.file
+    };
+    let report = validation::inspect_files_with(&files, args.mode.into())?;
+    for error in &report.errors {
+        println!("* error: {error}");
+    }
+    if args.show_warnings {
+        for warning in &report.warnings {
+            println!("* warning: {warning}");
+        }
+    }
+    if report.errors.is_empty() {
+        Ok(())
+    } else {
+        bail!("validation found {} error(s)", report.errors.len())
     }
 }
 
@@ -311,8 +378,7 @@ fn run_merge(args: MergeArgs) -> Result<()> {
     info!("reading edited buffer {}", context.draft_rel.display());
     let edited = fs::read_to_string(context.workdir.join(&context.draft_rel))
         .with_context(|| format!("read edited buffer {}", context.draft_rel.display()))?;
-    info!("parsing edited buffer");
-    let parsed = parse_edited_buffer(&edited)?;
+    let parsed = parse_and_validate_edited_buffer(&edited, &context.draft_rel)?;
     if parsed.included.is_empty() {
         bail!("edited buffer did not retain any PR markers");
     }
@@ -332,6 +398,27 @@ fn run_merge(args: MergeArgs) -> Result<()> {
 
     println!("created local merge commit {commit_oid}");
     Ok(())
+}
+
+fn parse_and_validate_edited_buffer(edited: &str, path: &Path) -> Result<EditedBuffer> {
+    info!("parsing edited buffer");
+    let parsed = parse_edited_buffer(edited)?;
+    let validation = validation::inspect_text(&path.display().to_string(), &parsed.final_text);
+    for warning in validation.warnings {
+        warn!("validation warning: {warning}");
+    }
+    if !validation.errors.is_empty() {
+        bail!(
+            "validation failed:\n{}",
+            validation
+                .errors
+                .iter()
+                .map(|error| format!("* error: {error}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+    }
+    Ok(parsed)
 }
 
 fn command_context(draft: Option<PathBuf>) -> Result<CommandContext> {
@@ -988,6 +1075,30 @@ mod tests {
     use super::*;
     use test_log::test;
 
+    #[test]
+    fn check_defaults_to_all_checks() {
+        let args = Args::try_parse_from(["submerge", "check"]).unwrap();
+        let CommandArgs::Check(args) = args.command else {
+            panic!("expected check command");
+        };
+        assert_eq!(args.mode, CheckMode::All);
+    }
+
+    #[test]
+    fn check_accepts_each_check_mode() {
+        for (name, expected) in [
+            ("all", CheckMode::All),
+            ("links", CheckMode::Links),
+            ("markdown", CheckMode::Markdown),
+        ] {
+            let args = Args::try_parse_from(["submerge", "check", name]).unwrap();
+            let CommandArgs::Check(args) = args.command else {
+                panic!("expected check command");
+            };
+            assert_eq!(args.mode, expected);
+        }
+    }
+
     fn test_signature() -> gix::actor::Signature {
         gix::actor::Signature {
             name: "Test".into(),
@@ -1383,6 +1494,30 @@ mod tests {
                 .final_text
                 .contains("* [Example](https://example.com/post)")
         );
+    }
+
+    #[test]
+    fn merge_buffer_checks_only_the_final_draft() {
+        let buffer = concat!(
+            "## Updates from Rust Community\n\n### Observations/Thoughts\n\n",
+            "* [Example](https://example.com/post) <!-- url=https://example.com ",
+            "submerge-pr=42 sha=0123456789abcdef0123456789abcdef01234567 ",
+            "author=alice title=Add `Example -->\n",
+        );
+        let path = Path::new("draft.md");
+        assert!(validation::inspect_text("draft.md", buffer).errors[0].contains("odd backticks"));
+
+        let parsed = parse_and_validate_edited_buffer(buffer, path).unwrap();
+        assert_eq!(parsed.included[0].pr_title, "Add `Example");
+        assert!(
+            parsed
+                .final_text
+                .ends_with("* [Example](https://example.com/post)\n")
+        );
+
+        let bad_draft = format!("{buffer}\nA stray ` character\n");
+        let error = parse_and_validate_edited_buffer(&bad_draft, path).unwrap_err();
+        assert!(error.to_string().contains("odd backticks"));
     }
 
     #[test]

@@ -29,6 +29,8 @@ jobs:
           update-pip: "false"
           update-setuptools: "false"
           update-wheel: "false"
+      - name: Test Python validation
+        run: python3 -m unittest discover -s tools/validation_tests -p 'test_*.py'
       - name: inspect_links for main
         if: ${{ github.event_name == 'push' }}
         run: python3 tools/inspect_links.py

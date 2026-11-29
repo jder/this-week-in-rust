@@ -249,7 +249,8 @@ def inspect_file(filename, *, tree: Union[pygit2.Tree, None] = None,
             LOG.debug(f'skipping missing file in tree: {filename}')
             return []
     else:
-        md_text = open(filename).read()
+        with open(filename) as file:
+            md_text = file.read()
     html = markdown.markdown(md_text)
     links = extract_links(
         filename, html, deny_project_tooling_links=deny_project_tooling_links)
@@ -289,8 +290,9 @@ def get_recent_files(dirs, count):
 
 def inspect_files(file_list: list[str], *, tree: Union[pygit2.Tree, None] = None,
                   deny_project_tooling_links=False):
-    """ Inspect a set of files, storing errors about duplicate links. """
+    """ Inspect a set of files, returning ordered links and recording duplicates. """
     linkset = {}
+    all_links = []
 
     for index, file in enumerate(file_list):
         links = inspect_file(
@@ -298,6 +300,7 @@ def inspect_files(file_list: list[str], *, tree: Union[pygit2.Tree, None] = None
             tree=tree,
             deny_project_tooling_links=deny_project_tooling_links,
         )
+        all_links.extend(links)
         LOG.debug(f'found links: {links}')
         for link in links:
             collision = linkset.get(link)
@@ -309,6 +312,8 @@ def inspect_files(file_list: list[str], *, tree: Union[pygit2.Tree, None] = None
                         f"possible duplicate link {link} in file {file} (also found in {collision})")
             else:
                 linkset[link] = file
+
+    return all_links
 
 
 def main():

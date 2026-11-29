@@ -4,7 +4,9 @@ use gix::{ObjectId, Repository};
 use log::{info, warn};
 use octocrab::{
     Octocrab,
-    models::{checks::ListCheckRuns, pulls::PullRequest, repos::DiffEntry},
+    models::{
+        CombinedStatus, StatusState, checks::ListCheckRuns, pulls::PullRequest, repos::DiffEntry,
+    },
     params::State,
     params::repos::Commitish,
 };
@@ -17,14 +19,18 @@ use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use url::Url;
 
+mod ci;
 mod marker;
 mod md;
 pub mod validation;
+
+pub use ci::Args as CiArgs;
 
 const GITHUB_OWNER: &str = "rust-lang";
 const GITHUB_REPO: &str = "this-week-in-rust";
 const PUBLIC_GIT_URL: &str = "https://github.com/rust-lang/this-week-in-rust.git";
 const DEFAULT_BASE: &str = "main";
+const CONTENT_STATUS_CONTEXT: &str = "Newsletter content validation";
 static DRAFT_FILENAME_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^\d{4}-\d{2}-\d{2}-this-week-in-rust\.md$").expect("valid draft filename regex")
 });
@@ -43,6 +49,8 @@ pub struct Args {
 pub enum CommandArgs {
     /// Validate TWiR Markdown and links.
     Check(CheckArgs),
+    /// Validate newsletter content for CI.
+    Ci(CiArgs),
     /// Discover eligible PRs and write an editable merge buffer.
     Fetch(FetchArgs),
     /// Read an edited merge buffer and create the local multi-parent merge commit.
@@ -187,6 +195,7 @@ struct CommandContext {
 pub async fn run(args: Args) -> Result<()> {
     match args.command {
         CommandArgs::Check(args) => run_check(args),
+        CommandArgs::Ci(args) => ci::run(args),
         CommandArgs::Fetch(args) => run_fetch(args).await,
         CommandArgs::Merge(args) => run_merge(args),
     }
@@ -584,7 +593,30 @@ async fn fetch_ci_state(
         .send()
         .await
         .with_context(|| format!("list check runs for {sha}"))?;
-    Ok(classify_check_runs(&check_runs))
+    let statuses: CombinedStatus = client
+        .get(
+            format!("/repos/{owner}/{name}/commits/{sha}/status"),
+            None::<&()>,
+        )
+        .await
+        .with_context(|| format!("read commit statuses for {sha}"))?;
+    let status = statuses
+        .statuses
+        .into_iter()
+        .find(|status| status.context.as_deref() == Some(CONTENT_STATUS_CONTEXT))
+        .map(|status| status.state);
+    Ok(classify_pr_checks(&check_runs, status))
+}
+
+fn classify_pr_checks(check_runs: &ListCheckRuns, content_status: Option<StatusState>) -> CiState {
+    let checks = classify_check_runs(check_runs);
+    match content_status {
+        _ if checks == CiState::Failure => CiState::Failure,
+        Some(StatusState::Failure | StatusState::Error) => CiState::Failure,
+        Some(StatusState::Success) if check_runs.check_runs.is_empty() => CiState::Success,
+        Some(StatusState::Success) | None => checks,
+        _ => CiState::Unknown,
+    }
 }
 
 fn classify_check_runs(check_runs: &ListCheckRuns) -> CiState {
@@ -1256,6 +1288,23 @@ mod tests {
         }));
 
         assert_eq!(classify_check_runs(&check_runs), CiState::Success);
+    }
+
+    #[test]
+    fn newsletter_commit_status_supports_target_event_checks() {
+        let no_checks = check_runs(serde_json::json!({"total_count": 0, "check_runs": []}));
+        assert_eq!(
+            classify_pr_checks(&no_checks, Some(StatusState::Success)),
+            CiState::Success
+        );
+        let succeeded = check_runs(serde_json::json!({
+            "total_count": 1, "check_runs": [check_run(Some("success"))],
+        }));
+        assert_eq!(
+            classify_pr_checks(&succeeded, Some(StatusState::Failure)),
+            CiState::Failure
+        );
+        assert_eq!(classify_pr_checks(&succeeded, None), CiState::Success);
     }
 
     #[test]

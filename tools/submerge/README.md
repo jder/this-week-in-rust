@@ -55,6 +55,14 @@ By default this runs all checks. Use `submerge check links` or
 `submerge merge` runs the same checks on the draft after removing PR metadata and refuses to create
 a merge commit if it finds errors.
 
+On GitHub, Correctness Checks runs for PRs targeting main and on pushes to main.
+The read-only job builds from trusted source before loading PR files as data.
+For PRs it compares link diagnostics with the event's exact base commit, applies
+the Project/Tooling restriction to authors without write access, and reports
+draft-template edits as warnings. A separate job publishes the status on the PR
+head and comments on diagnostics without checking out the PR. The repository's
+Actions event policy must allow `pull_request_target`.
+
 ### Create the merge commit
 
 ```

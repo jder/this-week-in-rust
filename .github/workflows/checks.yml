@@ -1,125 +1,210 @@
 name: Correctness Checks
+
 on:
-  pull_request:
-
-  # We avoid running the push event on PR branches so that
-  # they are instead run through pull_request and we get the PR base
-  # revision for use below.
+  # Run content checks for first-time contributors as well as existing ones.
+  pull_request_target:
+    branches: [main]
   push:
-    branches:
-      - main
+    branches: [main]
 
-permissions:
-  contents: read
+permissions: {}
+
+concurrency:
+  group: correctness-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 
 jobs:
-  Run-Markdown-Checks:
+  validate:
     name: Run Markdown Checks
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
     steps:
-      - name: checkout
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Check out trusted source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          path: trusted
+          ref: ${{ github.sha }}
           persist-credentials: false
-          fetch-depth: 0
-      - name: Install Python dependencies
-        uses: py-actions/py-dependency-install@9c419aa98bfb42280bdae2b0a736befd9b01e3b1 # v4.0.0
-        with:
-          path: "tools/requirements.txt"
-          update-pip: "false"
-          update-setuptools: "false"
-          update-wheel: "false"
-      - name: Test Python validation
-        run: python3 -m unittest discover -s tools/validation_tests -p 'test_*.py'
-      - name: inspect_links for main
+
+      - name: Test trusted Python validation
+        working-directory: trusted
+        run: |
+          python3 -m venv "$RUNNER_TEMP/python-validation"
+          "$RUNNER_TEMP/python-validation/bin/python" -m pip install --no-cache-dir -r tools/requirements.txt
+          "$RUNNER_TEMP/python-validation/bin/python" -m unittest discover -s tools/validation_tests -p 'test_*.py'
+
+      - name: Build trusted validator
+        working-directory: trusted
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/trusted-submerge
+        run: |
+          rustup update stable --no-self-update
+          cargo +stable build --locked --manifest-path tools/submerge/Cargo.toml
+
+      - name: Check main
         if: ${{ github.event_name == 'push' }}
-        run: python3 tools/inspect_links.py
+        working-directory: trusted
+        run: |
+          "$RUNNER_TEMP/trusted-submerge/debug/submerge" ci
+
       - name: Check PR author permissions
-        if: ${{ github.event_name == 'pull_request' }}
-        id: author_permission
-        shell: bash
+        if: ${{ github.event_name == 'pull_request_target' }}
+        id: author
         env:
           GH_TOKEN: ${{ github.token }}
           PR_AUTHOR: ${{ github.event.pull_request.user.login }}
         run: |
-            permission="$(
-                gh api \
-                    "repos/$GITHUB_REPOSITORY/collaborators/$PR_AUTHOR/permission" \
-                    --jq '.permission' 2>/dev/null || true
-            )"
+          permission="$(gh api "repos/$GITHUB_REPOSITORY/collaborators/$PR_AUTHOR/permission" --jq '.permission' 2>/dev/null || true)"
+          case "$permission" in
+            admin|write) deny=false ;;
+            *) deny=true ;;
+          esac
+          echo "deny-project-tooling-links=$deny" >> "$GITHUB_OUTPUT"
 
-            case "$permission" in
-                admin|write) deny_project_tooling_links=false ;;
-                *) deny_project_tooling_links=true ;;
-            esac
+      # This job has a read-only token and uses no repository secrets or caches.
+      # The PR checkout is only a source of Git objects and newsletter text.
+      - name: Check out PR merge commit as data
+        if: ${{ github.event_name == 'pull_request_target' }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          allow-unsafe-pr-checkout: true
+          path: pull-request
+          ref: refs/pull/${{ github.event.pull_request.number }}/merge
+          fetch-depth: 2
+          persist-credentials: false
+          submodules: false
+          lfs: false
 
-            echo "deny_project_tooling_links=$deny_project_tooling_links" \
-                >> "$GITHUB_OUTPUT"
-      - name: inspect_links for pull request
-        if: ${{ github.event_name == 'pull_request' }}
-        id: inspect_links_pr
-        shell: bash
-        env:
-          CHECK_OUTPUT_FILE: ${{ runner.temp }}/inspect-links-pr.txt
-          DENY_PROJECT_TOOLING_LINKS: ${{ steps.author_permission.outputs.deny_project_tooling_links }}
-        run: |
-            set +e
-            inspect_links_args=(
-                --since "${{ github.event.pull_request.base.sha }}"
-                --show-warnings
-            )
-            if [[ "$DENY_PROJECT_TOOLING_LINKS" == true ]]; then
-                inspect_links_args+=(--deny-project-tooling-links)
-            fi
-
-            python3 tools/inspect_links.py "${inspect_links_args[@]}" \
-                > "$CHECK_OUTPUT_FILE"
-            status="$?"
-            cat "$CHECK_OUTPUT_FILE"
-
-            exit "$status"
-      - name: inspect_markdown for main
-        if: ${{ github.event_name == 'push' }}
-        run: python3 tools/inspect_markdown.py --num-recent 5
-      - name: inspect_markdown for pull request
-        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
-        id: inspect_markdown_pr
-        shell: bash
-        env:
-          CHECK_OUTPUT_FILE: ${{ runner.temp }}/inspect-markdown-pr.txt
-        run: |
-            set +e
-            python3 tools/inspect_markdown.py --num-recent 5 > "$CHECK_OUTPUT_FILE"
-            status="$?"
-            cat "$CHECK_OUTPUT_FILE"
-
-            exit "$status"
-      - name: warn about edits to template
-        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
-        shell: bash
+      - name: Check PR data
+        if: ${{ github.event_name == 'pull_request_target' }}
+        id: check_pr
+        working-directory: trusted
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          CHECK_OUTPUT_FILE: ${{ runner.temp }}/template-pr.txt
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          DENY_PROJECT_TOOLING_LINKS: ${{ steps.author.outputs.deny-project-tooling-links }}
         run: |
-            if ! git diff --quiet "$BASE_SHA" HEAD -- draft/DRAFT_TEMPLATE; then
-                echo "* warning: The draft template has been edited; did you mean to edit the latest draft?" \
-                    | tee "$CHECK_OUTPUT_FILE"
+          repo="$GITHUB_WORKSPACE/pull-request"
+          if [[ "$(git -C "$repo" rev-parse HEAD^1)" != "$BASE_SHA" ||
+                "$(git -C "$repo" rev-parse HEAD^2)" != "$HEAD_SHA" ]]; then
+            echo "The PR merge ref does not match this event's base and head."
+            exit 1
+          fi
+
+          report_dir="$RUNNER_TEMP/pr-check-output"
+          mkdir -p "$report_dir"
+          if git -C "$repo" diff --quiet --no-ext-diff --no-textconv "$BASE_SHA" HEAD -- draft/DRAFT_TEMPLATE; then
+            :
+          else
+            diff_status=$?
+            if [[ "$diff_status" != 1 ]]; then
+              exit "$diff_status"
             fi
-      # Upload the check output so the workflow_run workflow can fetch it later.
-      # That follow-up workflow has permission to write PR comments, unlike this
-      # pull_request workflow which runs on possibly-untrusted forks.
-      - name: Prepare PR check output metadata
-        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
-        shell: bash
-        run: echo "${{ github.event.pull_request.number }}" > "${{ runner.temp }}/pr-number.txt"
-      - name: Upload PR check output
-        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+            echo "The draft template has been edited. Did you mean to edit the latest draft?" \
+              | tee "$report_dir/template-pr.txt"
+          fi
+
+          args=(ci --repo "$repo" --base "$BASE_SHA" --output-dir "$report_dir")
+          if [[ "$DENY_PROJECT_TOOLING_LINKS" == true ]]; then
+            args+=(--deny-project-tooling-links)
+          fi
+          "$RUNNER_TEMP/trusted-submerge/debug/submerge" "${args[@]}"
+
+      - name: Upload PR diagnostics
+        if: ${{ !cancelled() && steps.check_pr.outcome != 'skipped' && steps.check_pr.outcome != '' }}
+        id: upload
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: pr-check-output
-          path: |
-            ${{ runner.temp }}/pr-number.txt
-            ${{ runner.temp }}/inspect-links-pr.txt
-            ${{ runner.temp }}/inspect-markdown-pr.txt
-            ${{ runner.temp }}/template-pr.txt
+          path: ${{ runner.temp }}/pr-check-output/*.txt
           if-no-files-found: ignore
+
+  publish:
+    name: Publish PR check results
+    if: ${{ !cancelled() && github.event_name == 'pull_request_target' }}
+    needs: validate
+    runs-on: ubuntu-24.04
+    permissions:
+      pull-requests: write
+      statuses: write
+    steps:
+      - name: Download diagnostics as data
+        if: ${{ needs.validate.outputs.artifact-id != '' }}
+        uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5.0.0
+        with:
+          name: pr-check-output
+          path: ${{ runner.temp }}/pr-check-output
+
+      - name: Publish result for the current PR
+        if: ${{ !cancelled() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CHECK_RESULT: ${{ needs.validate.result }}
+          CHECK_OUTPUT_DIR: ${{ runner.temp }}/pr-check-output
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import subprocess
+          from pathlib import Path
+
+          def api(path, payload=None):
+              args = ["gh", "api", path]
+              if payload is not None:
+                  args.extend(["--method", "POST", "--input", "-"])
+              result = subprocess.run(
+                  args, input=json.dumps(payload) if payload is not None else None,
+                  text=True, stdout=subprocess.PIPE, check=True,
+              )
+              return json.loads(result.stdout)
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          number = int(os.environ["PR_NUMBER"])
+          head = os.environ["HEAD_SHA"]
+          run_url = os.environ["RUN_URL"]
+          pull = api(f"repos/{repo}/pulls/{number}")
+          if (pull["state"] != "open" or pull["head"]["sha"] != head
+                  or pull["base"]["sha"] != os.environ["BASE_SHA"]):
+              raise SystemExit("The pull request changed. Skipping stale results.")
+
+          # The target event runs on the base ref. Publish the result on
+          # the PR head so submerge and branch rules can look it up there.
+          passed = os.environ["CHECK_RESULT"] == "success"
+          api(f"repos/{repo}/statuses/{head}", {
+              "state": "success" if passed else "failure",
+              "context": "Newsletter content validation",
+              "target_url": run_url,
+          })
+
+          output_dir = Path(os.environ["CHECK_OUTPUT_DIR"])
+          sections = []
+          limit = 60_000
+          for title, name in [
+              ("Link check", "inspect-links-pr.txt"),
+              ("Markdown check", "inspect-markdown-pr.txt"),
+              ("Template check", "template-pr.txt"),
+          ]:
+              path = output_dir / name
+              if not path.is_file() or path.is_symlink():
+                  continue
+              with path.open(encoding="utf-8", errors="replace") as report:
+                  lines = report.read(limit).strip().splitlines()
+              if lines:
+                  # Indent all diagnostic text so Markdown cannot interpret it.
+                  sections.append(f"### {title}\n\n" + "\n".join(f"    {line}" for line in lines))
+
+          if sections:
+              intro = "Thank you for your contribution! The newsletter checks reported:\n\n"
+              details = f"\n\n[View workflow run]({run_url})"
+              report = intro + "\n\n".join(sections)
+              api(f"repos/{repo}/issues/{number}/comments", {
+                  "body": report[:limit - len(details)] + details,
+              })
+          PY

@@ -6,7 +6,7 @@ use html5ever::tokenizer::{
     BufferQueue, Tag as HtmlTag, TagKind, Token, TokenSink, TokenSinkResult, Tokenizer,
 };
 use linkify::{LinkFinder, LinkKind};
-use pulldown_cmark::{Event, Parser as MarkdownParser, Tag, TagEnd, html};
+use pulldown_cmark::{Event, HeadingLevel, Parser as MarkdownParser, Tag, TagEnd, html};
 use regex::Regex;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -17,6 +17,8 @@ use std::path::PathBuf;
 use std::sync::LazyLock;
 use url::{Position, Url, form_urlencoded};
 
+const PROJECT_TOOLING_TITLE: &str = "Project/Tooling Updates";
+const PROJECT_TOOLING_GUIDANCE: &str = "We are no longer accepting pull request submissions for the Project/Tooling Updates section. See https://github.com/rust-lang/this-week-in-rust/issues/8575 for details.";
 const MAX_COMMUNITY_ITEM_TEXT_CHARS: usize = 150;
 const VALID_TAGS: &[&str] = &[
     "p",
@@ -111,9 +113,10 @@ fn has_descriptive_text(text: &str) -> bool {
     }
     text.chars().any(char::is_alphanumeric)
 }
-fn inspect_links(text: &str, filename: &str) -> Report {
+fn inspect_links(text: &str, filename: &str, deny_project_tooling_links: bool) -> Report {
     let mut report = Report::default();
     let mut sections = SectionTracker::default();
+    let mut project_tooling_level = None;
     let mut active_link: Option<(String, String)> = None;
     let mut community_items: Vec<Option<CommunityItemState>> = Vec::new();
     let mut in_code_block = false;
@@ -122,7 +125,17 @@ fn inspect_links(text: &str, filename: &str) -> Report {
         match event {
             Event::Start(Tag::Heading { level, .. }) => sections.start_heading(level),
             Event::End(TagEnd::Heading(_)) => {
-                sections.end_heading();
+                if let Some((level, title)) = sections.end_heading()
+                    && deny_project_tooling_links
+                    && level <= HeadingLevel::H4
+                {
+                    if project_tooling_level.is_some_and(|current| level <= current) {
+                        project_tooling_level = None;
+                    }
+                    if title.eq_ignore_ascii_case(PROJECT_TOOLING_TITLE) {
+                        project_tooling_level = Some(level);
+                    }
+                }
             }
             Event::Start(Tag::CodeBlock(_)) => in_code_block = true,
             Event::End(TagEnd::CodeBlock) => in_code_block = false,
@@ -134,7 +147,15 @@ fn inspect_links(text: &str, filename: &str) -> Report {
                     item.finish(&mut report);
                 }
             }
-            Event::Start(Tag::Link { dest_url, .. }) if sections.in_community() => {
+            Event::Start(Tag::Link { dest_url, .. }) => {
+                if project_tooling_level.is_some() {
+                    report
+                        .errors
+                        .push(project_tooling_error(filename, &dest_url));
+                }
+                if !sections.in_community() {
+                    continue;
+                }
                 if let Some(Some(item)) = community_items.last_mut() {
                     item.links += 1;
                 } else if !sections.in_heading() {
@@ -188,6 +209,21 @@ fn inspect_links(text: &str, filename: &str) -> Report {
                     }
                 }
             }
+            Event::Html(value) | Event::InlineHtml(value) if project_tooling_level.is_some() => {
+                for tag in html_tags(&value) {
+                    if tag.kind == TagKind::StartTag
+                        && tag.name.as_ref() == "a"
+                        && let Some(href) = tag
+                            .attrs
+                            .iter()
+                            .find(|attr| attr.name.local.as_ref() == "href")
+                    {
+                        report
+                            .errors
+                            .push(project_tooling_error(filename, &href.value));
+                    }
+                }
+            }
             Event::Code(value) => {
                 if let Some(Some(item)) = community_items.last_mut() {
                     item.visible_text.push_str(&value);
@@ -214,6 +250,10 @@ fn inspect_links(text: &str, filename: &str) -> Report {
         }
     }
     report
+}
+
+fn project_tooling_error(filename: &str, url: &str) -> String {
+    format!("{filename}: {url}: {PROJECT_TOOLING_GUIDANCE}")
 }
 
 pub fn inspect_markdown(text: &str, filename: &str) -> Report {
@@ -385,6 +425,14 @@ pub fn inspect_files(files: &[PathBuf]) -> Result<Report> {
 }
 
 pub fn inspect_files_with(files: &[PathBuf], inspection: Inspection) -> Result<Report> {
+    inspect_files_with_policy(files, inspection, false)
+}
+
+pub(crate) fn inspect_files_with_policy(
+    files: &[PathBuf],
+    inspection: Inspection,
+    deny_project_tooling_links: bool,
+) -> Result<Report> {
     let named_texts = files
         .iter()
         .map(|path| {
@@ -393,7 +441,11 @@ pub fn inspect_files_with(files: &[PathBuf], inspection: Inspection) -> Result<R
             Ok((name, text))
         })
         .collect::<Result<Vec<_>>>()?;
-    Ok(inspect_named_texts_with(&named_texts, inspection))
+    Ok(inspect_named_texts_with(
+        &named_texts,
+        inspection,
+        deny_project_tooling_links,
+    ))
 }
 
 pub fn inspect_text(filename: &str, text: &str) -> Report {
@@ -431,18 +483,19 @@ pub fn recent_files(paths: &str, count: usize) -> Result<Vec<PathBuf>> {
 }
 
 fn inspect_named_texts(files: &[(String, String)]) -> Report {
-    inspect_named_texts_with(files, Inspection::All)
+    inspect_named_texts_with(files, Inspection::All, false)
 }
 
 pub(crate) fn inspect_named_texts_with(
     files: &[(String, String)],
     inspection: Inspection,
+    deny_project_tooling_links: bool,
 ) -> Report {
     let mut report = Report::default();
     let mut seen_links = BTreeMap::new();
     for (filename, text) in files {
         if inspection.includes_links() {
-            let links = inspect_links(text, filename);
+            let links = inspect_links(text, filename, deny_project_tooling_links);
             for link in &links.links {
                 if let Some(previous) = seen_links.get(link) {
                     if previous == filename {
@@ -749,6 +802,27 @@ mod tests {
     }
 
     #[test]
+    fn project_tooling_policy_applies_only_when_requested_and_in_scope() {
+        let text = concat!(
+            "## Updates from Rust Community\n\n### Project/Tooling Updates\n\n",
+            "* [Project](https://example.org/project)\n\n",
+            "#### Nested subsection\n\n",
+            "* <a href=\"https://example.org/also-project\">Also a project</a>\n\n",
+            "### Observations/Thoughts\n\n",
+            "* [Article](https://example.org/article)\n",
+        );
+        assert!(inspect_links(text, "case.md", false).errors.is_empty());
+        let report = inspect_links(text, "case.md", true);
+        assert_eq!(
+            report.errors,
+            [
+                project_tooling_error("case.md", "https://example.org/project"),
+                project_tooling_error("case.md", "https://example.org/also-project"),
+            ]
+        );
+    }
+
+    #[test]
     fn shared_validation_contract() {
         let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("../validation_tests/cases");
         verify_contract(&directory).unwrap();
@@ -769,19 +843,19 @@ mod tests {
                 .to_string(),
         )];
 
-        let links = inspect_named_texts_with(&files, Inspection::Links);
+        let links = inspect_named_texts_with(&files, Inspection::Links, false);
         assert_eq!(
             links.errors,
             ["expected a descriptive title for link: https://example.com/bare".to_string()]
         );
 
-        let markdown = inspect_named_texts_with(&files, Inspection::Markdown);
+        let markdown = inspect_named_texts_with(&files, Inspection::Markdown, false);
         assert_eq!(
             markdown.errors,
             ["case.md: found odd backticks: \"odd `backtick\"".to_string()]
         );
 
-        let all = inspect_named_texts_with(&files, Inspection::All);
+        let all = inspect_named_texts_with(&files, Inspection::All, false);
         assert_eq!(
             all.errors,
             [

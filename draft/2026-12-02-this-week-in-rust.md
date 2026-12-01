@@ -52,6 +52,8 @@ See here for details: https://github.com/rust-lang/this-week-in-rust/issues/8575
 
 ### Rust Walkthroughs
 
+* [CI verification link](https://example.com/twir-ci-baseline?utm_source=ci-verification)
+
 ### Research
 
 ### Miscellaneous

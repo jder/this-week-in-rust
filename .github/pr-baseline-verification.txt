@@ -1,0 +1,2 @@
+Disposable CI verification for changes that should trigger diagnostics.
+Trigger verification after main advanced.
